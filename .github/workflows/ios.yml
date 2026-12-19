@@ -1,27 +1,204 @@
+
 name: Build iOS IPA
-on: [workflow_dispatch]
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "APK download URL (leave empty if APK is already in input/)"
+        required: false
+        type: string
+        default: ""
+
+      obb_url:
+        description: "OBB download URL (leave empty if OBB is already in input/)"
+        required: false
+        type: string
+        default: ""
+
 jobs:
   build:
     runs-on: macos-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
+
       - name: Install tools
-        run: brew install cmake ninja xcodegen unicorn
-      - name: Extract and Build
         run: |
-          mkdir -p input/extracted
-          unzip -o input/*.apk 'lib/armeabi-v7a/libLEGO_M1.so' -d input/extracted
+          brew install cmake ninja unicorn
+
+      - name: Locate or Download Game Files
+        env:
+          APK_URL: ${{ inputs.apk_url }}
+          OBB_URL: ${{ inputs.obb_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p input
+
+          OBB_NAME="main.1057.com.lego.ninjago.toe.obb"
+          OBB_DEST="input/extracted/Android/Obb/com.lego.ninjago.toe"
+
+          echo "=== Checking for APK ==="
+
+          APK=$(find input -type f -iname '*.apk' -print -quit || true)
+
+          if [ -z "$APK" ]; then
+            if [ -z "$APK_URL" ]; then
+              echo "::error::APK is missing."
+              echo "Rerun this workflow and provide the APK download URL."
+              exit 1
+            fi
+
+            echo "Downloading APK..."
+
+            APK="input/game.apk"
+
+            curl -fL --retry 3 --retry-delay 2 \
+              "$APK_URL" -o "$APK"
+          fi
+
+          echo "APK: $APK"
+
+          echo "=== Validating APK ==="
+
+          if ! unzip -tq "$APK" >/dev/null; then
+            echo "::error::Downloaded APK is not a valid ZIP/APK."
+            exit 1
+          fi
+
+          if ! unzip -Z1 "$APK" | grep -Fxq 'lib/armeabi-v7a/libLEGO_M1.so'; then
+            echo "::error::APK does not contain libLEGO_M1.so at the expected ARM32 path."
+            exit 1
+          fi
+
+          echo "=== Checking for OBB ==="
+
+          OBB=$(find input -type f -name "$OBB_NAME" -print -quit || true)
+
+          if [ -z "$OBB" ]; then
+            if [ -z "$OBB_URL" ]; then
+              echo "::error::Game OBB is missing: $OBB_NAME"
+              echo "Rerun this workflow and provide the OBB download URL."
+              exit 1
+            fi
+
+            echo "Downloading OBB..."
+
+            OBB="input/$OBB_NAME"
+
+            curl -fL --retry 3 --retry-delay 2 \
+              "$OBB_URL" -o "$OBB"
+          fi
+
+          if [ ! -s "$OBB" ]; then
+            echo "::error::OBB file is empty or missing."
+            exit 1
+          fi
+
+          OBB_MIME=$(file --mime-type -b "$OBB")
+
+          if [ "$OBB_MIME" = "text/html" ]; then
+            echo "::error::OBB URL returned an HTML page instead of the OBB file."
+            exit 1
+          fi
+
+          echo "OBB: $OBB"
+          echo "OBB size: $(du -h "$OBB" | cut -f1)"
+
+          echo "=== Extracting game files ==="
+
+          mkdir -p "$OBB_DEST"
+
+          unzip -o "$APK" \
+            'lib/armeabi-v7a/libLEGO_M1.so' \
+            -d input/extracted
+
+          cp "$OBB" "$OBB_DEST/$OBB_NAME"
+
+          test -s input/extracted/lib/armeabi-v7a/libLEGO_M1.so
+          test -s "$OBB_DEST/$OBB_NAME"
+
+          echo "=== Game files ready ==="
+
+      - name: Install Python dependencies
+        run: |
           python3 -m venv tools/.venv
-          tools/.venv/bin/pip install -r tools/requirements.txt
+          tools/.venv/bin/python -m pip install \
+            -r tools/requirements.txt
+
+      - name: Build Guest Library
+        run: |
+          JOBS=$(sysctl -n hw.ncpu)
+
           cmake -S . -B build -G Ninja
-          cmake --build build
-          cd ios
+
+          cmake --build build \
+            --target nj_guest_aot \
+            --parallel "$JOBS"
+
+      - name: Generate Xcode Project
+        working-directory: ios
+        run: |
           xcodegen generate
-          xcodebuild -project Ninjago.xcodeproj -scheme NinjagoPhone -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO -derivedDataPath buildData build
+
+      - name: Build iOS Application
+        working-directory: ios
+        run: |
+          JOBS=$(sysctl -n hw.ncpu)
+
+          xcodebuild \
+            -project Ninjago.xcodeproj \
+            -scheme NinjagoPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath buildData \
+            -parallelizeTargets \
+            -jobs "$JOBS" \
+            build
+
+      - name: Package IPA
+        working-directory: ios
+        run: |
+          set -euo pipefail
+
+          APP="buildData/Build/Products/Release-iphoneos/Ninjago.app"
+
+          if [ ! -d "$APP" ]; then
+            echo "::error::Ninjago.app was not produced."
+            exit 1
+          fi
+
+          rm -rf Payload
           mkdir -p Payload
-          cp -r buildData/Build/Products/Release-iphoneos/*.app Payload/
-          zip -r NinjagoTournament.ipa Payload
-      - uses: actions/upload-artifact@v4
+
+          cp -R "$APP" Payload/
+
+          rm -f NinjagoTournament.ipa
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            Payload NinjagoTournament.ipa
+
+          test -s NinjagoTournament.ipa
+
+          echo "IPA created successfully."
+          ls -lh NinjagoTournament.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
         with:
           name: NinjagoTournament-IPA
           path: ios/NinjagoTournament.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
